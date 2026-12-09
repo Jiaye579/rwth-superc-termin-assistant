@@ -29,7 +29,7 @@ test('多个日期和时间按德国当地日期排序',()=>{
   const plan=A.inspect(doc,{...config,weekdays:[0,1,2,3,4,5,6]}); equal(plan.el.id,'early');equal(plan.slot,{date:'2099-11-02',time:'09:00'});
 });
 test('已经勾选最早时间时只进入下一步',()=>{fixture.querySelector('#early').checked=true;equal(A.inspect(doc,{...config,weekdays:[0,1,2,3,4,5,6]}).kind,'slot-next');});
-test('不符合日期条件的空位继续等待',()=>{equal(A.inspect(doc,{...config,until:'2026-11-30'}).kind,'watch');});
+test('不符合日期条件的空位继续等待',()=>{equal(A.inspect(doc,{...config,dateRanges:[{from:'',until:'2026-11-30'}]}).kind,'watch');});
 test('单个直接时间按钮可以识别',()=>{page(4,'<div id="suggest_details"><summary id="suggest_details_summary">02.11.2099</summary><button id="single" type="submit">08:30 Uhr auswählen</button></div>');equal(A.inspect(doc,{...config,weekdays:[0,1,2,3,4,5,6]}).el.id,'single');});
 const realGrid = await (await fetch('fixtures/superc-time-grid.html')).text();
 test('真实 SuperC 日历表格：日期标题与表格为兄弟节点，跳过禁用的 08:00',()=>{
@@ -55,6 +55,39 @@ test('日期标题自身不作为唯一搜索区域，时间方块还可使用 i
 test('折叠日期也参与最早时间排序，先展开正确日期',()=>{
   page(4,'<div id="sugg_accordion"><details><summary id="earliest-date">11.11.2099</summary><form class="suggestion_form"><button class="suggest_btn" type="submit">08:00</button></form></details><details open><summary>12.11.2099</summary><button type="submit">08:00</button></details></div>');
   const plan=A.inspect(doc,{...config,weekdays:[0,1,2,3,4,5,6]});equal(plan.kind,'click');equal(plan.el.id,'earliest-date');
+});
+const twoDayGrid = await (await fetch('fixtures/superc-two-day-accordion.html')).text();
+const chooseFeb = {...config, weekdays:[0,1,2,3,4,5,6], dateRanges:[{from:'2099-02-01',until:'2099-02-28'}]};
+const showFebGrid = () => page(4,twoDayGrid.replaceAll('02.2027','02.2099'));
+test('共用折叠区的日期与各自的时间表对应，并跳过灰色按钮',()=>{
+  showFebGrid();
+  equal(A.slots(doc).map(({date,time})=>({date,time})),[{date:'2099-02-10',time:'15:30'},{date:'2099-02-16',time:'10:30'}]);
+  const plan=A.inspect(doc,chooseFeb);
+  equal(plan.kind,'slot');equal(plan.el.id,'feb10-1530');equal(plan.slot,{date:'2099-02-10',time:'15:30'});
+});
+test('只接受第二天时，先展开第二天，再选择 10:30',()=>{
+  showFebGrid();
+  const cfg={...chooseFeb, dateRanges:[{from:'2099-02-16',until:'2099-02-16'}]};
+  let plan=A.inspect(doc,cfg);
+  equal(plan.kind,'click');equal(plan.el.id,'date-feb16');equal(plan.slot,undefined);
+  fixture.querySelector('#date-feb10').setAttribute('aria-expanded','false');
+  fixture.querySelector('#panel-feb10').hidden=true;
+  fixture.querySelector('#date-feb16').setAttribute('aria-expanded','true');
+  const panel=fixture.querySelector('#panel-feb16');
+  panel.removeAttribute('aria-hidden');panel.style.display='';
+  plan=A.inspect(doc,cfg);
+  equal(plan.kind,'slot');equal(plan.el.id,'feb16-1030');equal(plan.slot,{date:'2099-02-16',time:'10:30'});
+  equal(A.inspect(doc,chooseFeb).el.id,'date-feb10');
+  equal(A.inspect(doc,{...cfg,dateRanges:[{from:'2099-02-18',until:'2099-02-24'}]}).kind,'watch');
+});
+test('无 aria-labelledby 的官网折叠面板使用相邻日期，而不是整个折叠区的文本',()=>{
+  page(4,twoDayGrid.replaceAll('02.2027','02.2099').replace(/ aria-labelledby="[^"]+"/g,''));
+  equal(A.slots(doc).map(slot=>slot.date),['2099-02-10','2099-02-16']);
+});
+test('一块时间表找不到日期时，保留页面而不猜测日期或误报无号',()=>{
+  showFebGrid();
+  fixture.querySelector('#date-feb10').remove();
+  equal(A.inspect(doc,chooseFeb).kind,'pause');
 });
 test('隐藏单选输入使用可见标签点击，保留原单选状态判断',()=>{
   page(4,'<div id="suggest_details"><h3>11.11.2099</h3><input type="radio" id="hidden-radio" name="slot" style="display:none"><label for="hidden-radio" id="radio-tile">08:15</label><button id="WeiterButton">Weiter</button></div>');
@@ -180,7 +213,7 @@ test('选时确认只适用于第4或第5步，不作用于其他步骤',()=>{
   for(const stage of [1,2,3,6]){slotDialogPage(stage);noSlotDialogClick();}
 });
 test('未选中时间、已提交或日期不符合配置时不会自动确认窗口',()=>{
-  slotDialogPage();noSlotDialogClick({awaitingSlotDialog:true});noSlotDialogClick({...slotDialogSession,submittedAt:1});noSlotDialogClick(slotDialogSession,{...realFormConfig,until:'2099-11-01'});
+  slotDialogPage();noSlotDialogClick({awaitingSlotDialog:true});noSlotDialogClick({...slotDialogSession,submittedAt:1});noSlotDialogClick(slotDialogSession,{...realFormConfig,dateRanges:[{from:'',until:'2099-11-01'}]});
 });
 test('选时确认仍须核实RWTH学生和SuperC分类',()=>{
   slotDialogPage(4,'<div id="details_infobox">FH Studenten · Andere Außenstelle</div>');noSlotDialogClick();

@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),zlib=require('node:zlib'),crypto=require('node:crypto');
 const {buildRelease}=require('../tools/build-release.cjs');
-const RUNTIME=['adapter.js','alert.wav','background.js','content.js','core.js','diagnostics.js','icon.png','manifest.json','offscreen.html','offscreen.js','options.css','options.html','options.js','sound.js'];
+const RUNTIME=['adapter.js','alert.wav','background.js','content.js','core.js','diagnostics.js','icon.png','interruption.wav','manifest.json','offscreen.html','offscreen.js','options.css','options.html','options.js','sound.js'];
 const EXPECTED=[...RUNTIME.map(name=>'extension/'+name),'README.zh-CN.txt','安装说明.html'];
 function fixture(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'termin-release-test-'));

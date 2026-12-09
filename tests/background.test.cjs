@@ -6,9 +6,9 @@ const path = require('node:path');
 const {webcrypto} = require('node:crypto');
 const C = require('../extension/core.js');
 const cfg = () => ({...structuredClone(C.DEFAULTS), eligible: true, profile: {...C.DEFAULTS.profile, firstName: 'Test', lastName: 'User', email: 'test@example.org'}});
-function setup({transformStoredConfig = value => value, beforeStorageSet = () => {}} = {}) {
+function setup({transformStoredConfig = value => value, beforeStorageSet = () => {}, interruptionPlays = true} = {}) {
   const handlers = {}, alarms = new Map(), tabs = new Map(), data = {config: cfg()}, events = [];
-  let id = 0, safeToReload = true, offscreenExists = false, tabReadFails = false;
+  let id = 0, safeToReload = true, offscreenExists = false, tabReadFails = false, pageUnresponsive = false, reloadFails = false;
   // Storage serializes values and can return dictionaries in a different key order.
   // Unlike structuredClone, this models that boundary rather than preserving insertion order.
   function storageCopy(value) {
@@ -25,15 +25,20 @@ function setup({transformStoredConfig = value => value, beforeStorageSet = () =>
       set: async value => { await beforeStorageSet(value); Object.assign(data, storageCopy(value)); if (value.config) data.config = transformStoredConfig(data.config); },
       remove: async key => { for (const entry of Array.isArray(key) ? key : [key]) delete data[entry]; }
     }},
-    runtime: {id: 'test', getURL: file => 'chrome-extension://test/' + file, getContexts: async () => offscreenExists ? [{}] : [], sendMessage: async message => { events.push([message.type, message.duration]); return {ok: true}; }, onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'), openOptionsPage: async () => {}},
+    runtime: {id: 'test', getURL: file => 'chrome-extension://test/' + file, getContexts: async () => offscreenExists ? [{}] : [], sendMessage: async message => { events.push([message.type, message.duration]); return {ok: message.type !== 'PLAY_INTERRUPTION' || interruptionPlays}; }, onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'), openOptionsPage: async () => {}},
     offscreen: {createDocument: async () => { offscreenExists = true; }},
     action: {setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, onClicked: event('action')},
     alarms: {get: async name => alarms.get(name), create: async (name, value) => alarms.set(name, value), clear: async name => alarms.delete(name), onAlarm: event('alarm')},
     tabs: {create: async args => { const tab = {id: ++id, windowId: 10, ...args}; tabs.set(id, tab); return tab; },
       get: async id => { if (tabReadFails || !tabs.has(id)) throw new Error('closed'); return tabs.get(id); },
       update: async (id, value) => Object.assign(tabs.get(id), value),
-      reload: async id => events.push(['reload', id]),
-      sendMessage: async (id, msg) => { events.push([msg.type, id]); return msg.type === 'CAN_RELOAD' ? {safe: safeToReload} : {ok: true}; }, onRemoved: event('removed')},
+      reload: async id => { if (reloadFails) throw new Error('reload failed'); events.push(['reload', id]); },
+      sendMessage: async (id, msg) => {
+        events.push([msg.type, id]);
+        if (msg.type !== 'CAN_RELOAD') return {ok: true};
+        if (pageUnresponsive) throw new Error('receiving end does not exist');
+        return {ready: true, safe: safeToReload};
+      }, onRemoved: event('removed')},
     notifications: {create: async (id, options) => events.push(['notify', id, options]), onClicked: event('notify'), onButtonClicked: event('notifyButton')}
   };
   chrome.windows={get:async id=>({id,state:'minimized'}),update:async (id,changes)=>{events.push(['focus-window',id,changes]);return {id,...changes};}};
@@ -43,12 +48,14 @@ function setup({transformStoredConfig = value => value, beforeStorageSet = () =>
   const options = {id: 'test', tab: {id: 999}, frameId: 0, url: 'chrome-extension://test/options.html'};
   const sender = () => ({id: 'test', tab: {id: data.run.tabId}, frameId: 0, url: C.START});
   const message = (value, source = options) => new Promise(resolve => handlers.message(value, source, resolve));
-  return {data, alarms, tabs, events, handlers, message, sender, setSafe: v => { safeToReload = v; }, setTabReadFails: v => { tabReadFails = v; }};
+  return {data, alarms, tabs, events, handlers, message, sender, setSafe: v => { safeToReload = v; },
+    setTabReadFails: v => { tabReadFails = v; }, setPageUnresponsive: v => { pageUnresponsive = v; }, setReloadFails: v => { reloadFails = v; }};
 }
 // Sound playback has its own serialized queue. Drain its microtasks before
 // asserting that a background event did or did not start audio.
 const settleSound = () => new Promise(resolve => setImmediate(resolve));
 const plays = env => env.events.filter(event => event[0] === 'PLAY_ALARM');
+const interruptions = env => env.events.filter(event => event[0] === 'PLAY_INTERRUPTION');
 test('clearing personal data also removes local diagnostic screenshots and stops an active run', async () => {
   const env=setup();await env.message({type:'START'});
   await env.message({type:'HUMAN_WAIT',runId:env.data.run.runId,message:'等待验证码'},env.sender());
@@ -58,9 +65,22 @@ test('clearing personal data also removes local diagnostic screenshots and stops
 });
 function assertSilentAttention(env) {
   assert.equal(plays(env).length, 0, 'attention without a slot must not play the appointment alarm');
+  assert.equal(interruptions(env).length, 0);
   const notices = env.events.filter(event => event[0] === 'notify');
   assert.equal(notices.length, 1, 'the reason must remain visible in a notification');
   assert.equal(notices[0][2].silent, true, 'the OS notification must also be silent');
+}
+function assertInterruption(env, silent = true) {
+  assert.equal(env.data.run.phase, 'handoff');
+  assert.equal(env.data.run.active, false);
+  assert.equal(plays(env).length, 0);
+  assert.equal(interruptions(env).length, 1);
+  const notices = env.events.filter(event => event[0] === 'notify');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0][2].requireInteraction, true);
+  assert.equal(notices[0][2].silent, silent);
+  assert.match(notices[0][2].title, /监测中断/);
+  assert.equal(notices[0][2].message, env.data.run.message);
 }
 test('options opened in a browser tab can save and read back the actual persisted config', async () => {
   const env = setup();
@@ -142,7 +162,7 @@ test('profile cannot be edited during an active run; malformed config does not s
 test('browser restart stops the old run and resume preserves current tab', async () => {
   const env = setup(); await env.message({type: 'START'});
   const id = env.data.run.tabId;
-  await env.handlers.startup(); assert.equal(env.data.run.active, false);
+  await env.handlers.startup(); assertInterruption(env);
   await env.message({type: 'START', resume: true}); assert.equal(env.data.run.tabId, id); assert.equal(env.tabs.size, 1);
 });
 test('final submission is durable and allowed only once, including resume and duplicate messages', async () => {
@@ -197,35 +217,85 @@ test('ordinary no-slot waiting and polling produce no audio or attention notific
   await env.message({type:'WAIT',runId:env.data.run.runId,message:'暂无空位，等待下次检查。'},env.sender());
   await env.handlers.alarm({name:'termin-poll'});await settleSound();
   assert.equal(env.data.run.active,true);assert.equal(plays(env).length,0);
+  assert.equal(interruptions(env).length,0);
   assert.equal(env.events.some(event=>event[0]==='notify'),false);
   assert.equal(env.events.filter(event=>event[0]==='reload').length,1);
 });
-test('an unrecognized page without a slot prompts silently instead of playing the appointment alarm', async () => {
+test('an unrecognized page uses the interruption sound, distinct from the appointment alarm', async () => {
   const env=setup();await env.message({type:'START'});
   const reason='时间页面结构无法识别，请手动选择。';
   await env.message({type:'HANDOFF',runId:env.data.run.runId,message:reason},env.sender());await settleSound();
   assert.equal(env.data.run.phase,'handoff');assert.equal(env.data.run.message,reason);
-  assertSilentAttention(env);
+  assertInterruption(env);
 });
-test('the 45-second guard without a slot reports a silent interruption', async () => {
+test('the 45-second guard alerts the user to an interruption', async () => {
   const env=setup();await env.message({type:'START'});
   await env.handlers.alarm({name:'termin-guard'});await settleSound();
   assert.equal(env.data.run.active,false);assert.match(env.data.run.message,/45 秒/);
-  assertSilentAttention(env);
+  assertInterruption(env);
 });
-test('a page that is no longer safe to refresh prompts silently without a slot', async () => {
+test('a page that is no longer safe to refresh alerts without touching the page', async () => {
   const env=setup();await env.message({type:'START'});
   await env.message({type:'WAIT',runId:env.data.run.runId,message:'暂无空位'},env.sender());
   env.setSafe(false);await env.handlers.alarm({name:'termin-poll'});await settleSound();
   assert.equal(env.events.some(event=>event[0]==='reload'),false);
-  assert.match(env.data.run.message,/页面已改变/);assertSilentAttention(env);
+  assert.match(env.data.run.message,/页面已改变/);assertInterruption(env);
 });
-test('a tab read failure without a slot reports the failure silently', async () => {
+test('a transient page-script failure retries quietly and resumes after checking safety again', async () => {
   const env=setup();await env.message({type:'START'});
   await env.message({type:'WAIT',runId:env.data.run.runId,message:'暂无空位'},env.sender());
-  env.setTabReadFails(true);await env.handlers.alarm({name:'termin-poll'});await settleSound();
-  assert.equal(env.data.run.phase,'handoff');assert.match(env.data.run.message,/关闭或无法读取/);
-  assertSilentAttention(env);
+  const firstTime=env.data.run.nextCheckAt;
+  env.setPageUnresponsive(true);await env.handlers.alarm({name:'termin-poll',scheduledTime:firstTime});
+  assert.equal(env.data.run.phase,'waiting');
+  assert.equal(env.data.run.checks,1);
+  assert.match(env.data.run.message,/页面没有回应.*重试/);
+  assert.equal(env.alarms.get('termin-poll').when,env.data.run.nextCheckAt);
+  await env.handlers.alarm({name:'termin-poll',scheduledTime:env.data.run.nextCheckAt-1});
+  assert.equal(env.events.filter(event=>event[0]==='CAN_RELOAD').length,1);
+  env.setPageUnresponsive(false);
+  await env.handlers.alarm({name:'termin-poll',scheduledTime:env.data.run.nextCheckAt});
+  assert.equal(env.data.run.phase,'checking');
+  assert.equal(env.data.run.pollRetry,undefined);
+  assert.equal(env.events.filter(event=>event[0]==='reload').length,1);
+  assert.ok(env.alarms.has('termin-guard'));
+  assert.equal(interruptions(env).length,0);
+  assert.equal(env.events.some(event=>event[0]==='notify'),false);
+});
+test('persistent polling failures tell the user which operation failed after a single retry', async () => {
+  for (const [fail, reason] of [
+    ['setTabReadFails', /无法读取预约标签页/],
+    ['setPageUnresponsive', /预约页面没有回应/],
+    ['setReloadFails', /浏览器未能刷新预约页面/]
+  ]) {
+    const env=setup();await env.message({type:'START'});
+    await env.message({type:'WAIT',runId:env.data.run.runId,message:'暂无空位'},env.sender());
+    env[fail](true);
+    await env.handlers.alarm({name:'termin-poll'});
+    assert.equal(env.data.run.active,true);
+    await env.handlers.alarm({name:'termin-poll'});
+    await env.handlers.alarm({name:'termin-poll'});
+    assert.match(env.data.run.message,reason);
+    assert.match(env.data.run.message,/重试后仍无法继续/);
+    assert.equal(env.alarms.size,0);
+    assertInterruption(env);
+  }
+});
+test('closing the bound appointment tab prompts once, with system sound as a fallback', async () => {
+  const env=setup({interruptionPlays:false});await env.message({type:'START'});
+  const tabId=env.data.run.tabId;
+  await env.handlers.removed(tabId+1);
+  assert.equal(env.data.run.active,true);
+  env.tabs.delete(tabId);
+  await env.handlers.removed(tabId);
+  await env.handlers.removed(tabId);
+  assert.match(env.data.run.message,/标签页已关闭/);
+  assertInterruption(env,false);
+});
+test('a user-initiated stop stays quiet', async () => {
+  const env=setup();await env.message({type:'START'});
+  await env.message({type:'STOP'});
+  assert.equal(interruptions(env).length,0);
+  assert.equal(env.events.some(event=>event[0]==='notify'),false);
 });
 test('a completion message without a previously found slot cannot start the appointment alarm', async () => {
   const env=setup();await env.message({type:'START'});
