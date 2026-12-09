@@ -7,7 +7,7 @@ const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const RUNTIME_FILES = Object.freeze([
   'adapter.js', 'alert.wav', 'background.js', 'content.js', 'core.js',
-  'diagnostics.js', 'icon.png', 'manifest.json', 'offscreen.html',
+  'diagnostics.js', 'icon.png', 'interruption.wav', 'manifest.json', 'offscreen.html',
   'offscreen.js', 'options.css', 'options.html', 'options.js', 'sound.js'
 ]);
 const RELEASE_FILES = Object.freeze([
