@@ -30,9 +30,20 @@
         </details>
         <div class="divider"></div>
         <div class="card-heading"><span class="number">02</span><div><h2>可去的时间</h2><p>在符合以下条件的空位中，始终选择最早的一项。</p></div></div>
+        <fieldset class="date-ranges" aria-describedby="date-range-hint">
+          <legend>期望日期</legend>
+          <p id="date-range-hint" class="hint">可添加多个日期段，命中任意一段即可，含起止当天。单日请填相同的起止日期。只填一段时可留空任意一端，两端都留空则不限日期。</p>
+          <div id="date-ranges"></div>
+          <button id="add-date-range" type="button">＋ 添加日期段</button>
+          <template id="date-range-template">
+            <div class="date-range grid" data-date-range role="group">
+              <label>开始日期<input type="date" name="rangeFrom"></label>
+              <label>结束日期<input type="date" name="rangeUntil"></label>
+              <button type="button">移除</button>
+            </div>
+          </template>
+        </fieldset>
         <div class="grid">
-          <label>最早日期<input name="from" type="date"><span class="hint">留空：从今天开始</span></label>
-          <label>最晚日期<input name="until" type="date"><span class="hint">留空：不限日期</span></label>
           <label>每天开始时间<input name="after" type="time" required value="00:00"></label>
           <label>每天结束时间<input name="before" type="time" required value="23:59"></label>
         </div>
@@ -45,7 +56,7 @@
         </div>
         <label class="eligibility"><input type="checkbox" name="eligible" required><span>我确认自己适用 <b>RWTH Studenten / SuperC</b>，且不是刚从其他城市外管局转入的情况。</span></label>
         <label class="eligibility"><input type="checkbox" name="autoSubmit" checked><span><b>自动提交预约</b>：选好时间、填完资料且核对通过后，直接提交一次。先填普通资料；等你完成验证码、同意项及缺失资料后，在原页自动继续。</span></label>
-        <label style="margin-top:18px">铃声持续时间<select name="alarmDuration"><option value="120">连续响 2 分钟</option><option value="0">一直响，直到我手动关闭</option></select><span class="hint">发现符合条件的时间时在后台播放，不需要保持设置页打开。监测异常只显示静音通知；浏览器退出时无法播放。</span></label>
+        <label style="margin-top:18px">放号铃声持续时间<select name="alarmDuration"><option value="120">连续响 2 分钟</option><option value="0">一直响，直到我手动关闭</option></select><span class="hint">发现符合条件的时间时在后台播放，不需要保持设置页打开。</span></label>
         <div class="save-row"><button class="primary" type="submit">保存资料与条件</button><span id="save-result" role="status"></span></div>
         <p class="privacy">仅当你启动助手后，资料才会填入绑定的外管局官网标签页。扩展无服务器、不向 Telegram 或其他服务发送资料；本地存储未单独加密。</p>
       </form>
@@ -58,12 +69,12 @@
           <button id="reset-submission" class="text-button" type="button" hidden>已核实没有预约成功，允许重新监测</button>
           <p class="hint">只管理一张预约页。选时后自动点击弹窗右下角蓝色继续按钮，每轮最多一次，然后填写资料。自动提交仅发送一次；验证码、同意项及确认邮件仍需你处理。</p>
         </section>
-        <section class="card"><h2>铃声提醒</h2><p class="small">仅发现符合条件的时间时启动长铃；测试按钮也会播放。无号时保持安静。超时、网络异常或需要接手只显示静音通知。同一轮后续通知不会重启铃声。</p><div class="button-pair"><button id="sound" type="button">测试铃声 ♫</button><button id="stop-sound" type="button">关闭铃声</button></div><p id="sound-result" class="hint" role="status"></p></section>
+        <section class="card"><h2>铃声提醒</h2><p class="small">找到符合条件的时间时响长铃。监测意外中断时会发出短提示音，通知会写明原因。正常等待空位时保持安静。</p><div class="button-pair"><button id="sound" type="button">测试放号铃声</button><button id="test-interruption" type="button">测试中断提示音</button></div><button id="stop-sound" class="text-button" type="button">关闭铃声</button><p id="sound-result" class="hint" role="status"></p></section>
         <section class="card"><h2>卡住时自动留档</h2><p class="small">等待验证码、遇到未知弹窗或需要接手时，自动保留诊断。截图和记录只存在此浏览器，保留最近 6 条，可下载后发来排查。</p><button id="enable-capture" type="button">启用自动截图（浏览器授权）</button><p id="capture-permission" class="hint" role="status"></p><p class="hint">Chrome 原生截图要求“所有网站”权限；本工具只截绑定的外管局官网标签页，截图前后都会核对。截图可能包含表单资料与验证码，请按需分享。</p><div id="diagnostics"></div></section>
         <section class="card log-card"><h2>最近记录</h2><ol id="log"><li>尚无记录</li></ol></section>
         <div class="help"><p>等待验证码或弹窗时，在官网处理，完成后助手会自动继续。若已暂停，再点“继续当前页面”。</p><p>“选中时间”不等于“预约成功”。以官网结果及确认邮件为准。</p><button id="clear" class="text-button" type="button">清除扩展内资料和诊断截图</button><p class="hint">清除后，已经填入官网的内容及已下载的文件仍需你自行清理。</p></div>
       </aside>
     </div>
-    <footer>独立的个人预约辅助工具 · 非 RWTH 或外管局官方产品 · v0.3.1</footer>
+    <footer>独立的个人预约辅助工具 · 非 RWTH 或外管局官方产品 · v0.4.2</footer>
   </main>
 </body></html>

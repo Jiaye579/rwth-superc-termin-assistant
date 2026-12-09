@@ -2,9 +2,41 @@
 const form = document.getElementById('settings');
 const C = globalThis.TerminCore;
 const $ = id => document.getElementById(id);
+const rangeList = $('date-ranges');
+function labelDateRanges() {
+  [...rangeList.children].forEach((row, index) => {
+    row.setAttribute('aria-label', `第 ${index + 1} 段期望日期`);
+    row.querySelector('button').setAttribute('aria-label', `移除第 ${index + 1} 段期望日期`);
+  });
+}
+function markUnsaved() { $('save-result').textContent = '有修改，尚未保存'; }
+function addDateRange({from = '', until = ''} = {}) {
+  const row = $('date-range-template').content.firstElementChild.cloneNode(true);
+  row.querySelector('[name="rangeFrom"]').value = from;
+  row.querySelector('[name="rangeUntil"]').value = until;
+  row.querySelector('button').addEventListener('click', () => {
+    const neighbor = row.nextElementSibling || row.previousElementSibling;
+    row.remove();
+    labelDateRanges();
+    (neighbor?.querySelector('[name="rangeFrom"]') || $('add-date-range')).focus();
+    markUnsaved();
+  });
+  rangeList.append(row);
+  labelDateRanges();
+  return row;
+}
+$('add-date-range').addEventListener('click', () => {
+  addDateRange().querySelector('[name="rangeFrom"]').focus();
+  markUnsaved();
+});
 function setForm(config) {
   for (const [key, value] of Object.entries(config.profile)) form.elements[key].value = value;
-  for (const key of ['from', 'until', 'after', 'before', 'interval', 'alarmDuration']) form.elements[key].value = config[key] ?? C.DEFAULTS[key];
+  for (const key of ['after', 'before', 'interval', 'alarmDuration']) form.elements[key].value = config[key] ?? C.DEFAULTS[key];
+  rangeList.replaceChildren();
+  const ranges = C.dateRanges(config);
+  if (Array.isArray(ranges) && ranges.length) {
+    for (const range of ranges) addDateRange(range || {});
+  } else addDateRange();
   form.elements.autoSubmit.checked = config.autoSubmit !== false;
   for (const input of form.querySelectorAll('[name="weekday"]')) input.checked = config.weekdays.includes(Number(input.value));
   form.elements.eligible.checked = config.eligible;
@@ -14,7 +46,12 @@ function setForm(config) {
 function readForm() {
   const data = new FormData(form), profile = {};
   for (const key of Object.keys(C.DEFAULTS.profile)) profile[key] = String(data.get(key) || '').trim();
-  return {profile, interval: Number(data.get('interval')), autoSubmit: data.has('autoSubmit'), alarmDuration: Number(data.get('alarmDuration')), from: data.get('from'), until: data.get('until'), after: data.get('after'), before: data.get('before'),
+  const dateRanges = [...rangeList.children].map(row => ({
+    from: row.querySelector('[name="rangeFrom"]').value,
+    until: row.querySelector('[name="rangeUntil"]').value
+  }));
+  if (dateRanges.length === 1 && !dateRanges[0].from && !dateRanges[0].until) dateRanges.pop();
+  return {profile, interval: Number(data.get('interval')), autoSubmit: data.has('autoSubmit'), alarmDuration: Number(data.get('alarmDuration')), dateRanges, after: data.get('after'), before: data.get('before'),
     weekdays: data.getAll('weekday').map(Number), excludedDates: String(data.get('excludedDates')).split(/[,，\s]+/).filter(Boolean),
     eligible: data.has('eligible'), extraFields: JSON.parse(String(data.get('extraFields')).trim() || '{}')};
 }
@@ -82,8 +119,8 @@ form.addEventListener('submit', async event => {
     $('save-result').textContent = `已保存到本地浏览器（${savedTime}）`;
   } catch (error) { $('save-result').textContent = '保存未成功：' + (error instanceof SyntaxError ? '补充字段 JSON 格式不正确。' : error.message); }
 });
-form.addEventListener('input', () => { $('save-result').textContent = '有修改，尚未保存'; });
-form.addEventListener('change', () => { $('save-result').textContent = '有修改，尚未保存'; });
+form.addEventListener('input', markUnsaved);
+form.addEventListener('change', markUnsaved);
 async function command(type, extra) {
   try { await request(type, extra); return true; }
   catch (error) { $('run-message').textContent = error.message; return false; }
@@ -99,6 +136,13 @@ $('clear').addEventListener('click', async () => { if (await command('CLEAR_PROF
 $('sound').addEventListener('click', async () => {
   try { await request('TEST_SOUND', {duration: Number(form.elements.alarmDuration.value)}); showSound((await chrome.storage.local.get('sound')).sound); }
   catch (error) { $('sound-result').textContent = error.message; }
+});
+$('test-interruption').addEventListener('click', async () => {
+  try {
+    if (globalThis.TERMIN_DEMO) await new Audio('interruption.wav').play();
+    else await request('TEST_INTERRUPTION_SOUND');
+    $('sound-result').textContent = '正在测试监测中断的短提示音。';
+  } catch (error) { $('sound-result').textContent = error.message; }
 });
 $('stop-sound').addEventListener('click', async () => { if (await command('STOP_SOUND')) showSound((await chrome.storage.local.get('sound')).sound); });
 $('enable-capture').addEventListener('click', async () => {

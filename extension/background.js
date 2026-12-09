@@ -4,6 +4,7 @@ importScripts('sound.js');
 importScripts('diagnostics.js');
 const C = globalThis.TerminCore;
 const POLL = 'termin-poll', GUARD = 'termin-guard';
+const POLL_RETRY_MS = 30000;
 let queue = Promise.resolve();
 const serial = job => { const result = queue.then(job); queue = result.catch(() => {}); return result; };
 const state = async () => (await chrome.storage.local.get('run')).run || {active: false, phase: 'idle', message: '尚未开始。', log: []};
@@ -25,11 +26,11 @@ async function focusAppointment(tabId) {
   } catch { /* The tab may have been closed or the OS may decline foreground focus. */ }
 }
 async function alertUser(run, diagnostic) {
-  // A handoff can be caused by a timeout, changed page or network failure, even
-  // before any appointment is found. Only the slot ACTION starts the long alarm.
+  const interrupted = run.phase === 'handoff';
+  const played = interrupted && await TerminSound.interrupted();
   try {
-    const title = run.selected ? 'RWTH SuperC · 请核对预约进度' : run.phase === 'done' ? 'RWTH SuperC · 请核对官网结果' : 'RWTH SuperC · 监测已暂停';
-    await chrome.notifications.create('termin-attention', {type: 'basic', iconUrl: 'icon.png', title, message: run.message, priority: 2, silent: true, buttons: [{title: '关闭铃声'}, {title: '打开助手'}]});
+    const title = interrupted ? 'RWTH SuperC · 监测中断' : run.phase === 'done' ? 'RWTH SuperC · 请核对官网结果' : 'RWTH SuperC · 等待你处理';
+    await chrome.notifications.create('termin-attention', {type: 'basic', iconUrl: 'icon.png', title, message: run.message, priority: 2, silent: !interrupted || played, requireInteraction: interrupted, buttons: [{title: '关闭铃声'}, {title: '打开助手'}]});
   } catch { /* OS notifications can be disabled. The options page and badge still show the result. */ }
   if (run.selected) await focusAppointment(run.tabId);
   void TerminDiagnostics.record(run, diagnostic);
@@ -37,12 +38,51 @@ async function alertUser(run, diagnostic) {
 async function stop(run, message, phase = 'paused', notify = false, diagnostic) {
   await clearAlarms(); run.active = false; run.phase = phase; run.nextCheckAt = null;
   await save(run, message);
-  try { await chrome.tabs.sendMessage(run.tabId, {type: 'STOP', message}); } catch {}
+  if (run.tabId) void chrome.tabs.sendMessage(run.tabId, {type: 'STOP', message}, {frameId: 0}).catch(() => {});
   if (notify) await alertUser(run, diagnostic);
   return run;
 }
 function official(url) {
   try { const u = new URL(url); return u.origin === 'https://termine.staedteregion-aachen.de' && u.pathname.startsWith('/auslaenderamt/'); } catch { return false; }
+}
+async function pageStatus(tabId) {
+  let timeout;
+  try {
+    return await Promise.race([
+      chrome.tabs.sendMessage(tabId, {type: 'CAN_RELOAD'}, {frameId: 0}),
+      new Promise(resolve => { timeout = setTimeout(resolve, 6000); })
+    ]);
+  } finally { clearTimeout(timeout); }
+}
+async function retryPoll(run, reason) {
+  if (run.pollRetry) return stop(run, `${reason}。重试后仍无法继续，请检查官网标签页。`, 'handoff', true);
+  run.pollRetry = true;
+  run.nextCheckAt = Date.now() + POLL_RETRY_MS;
+  await save(run, `${reason}，将稍后重试一次。`);
+  try { await chrome.alarms.create(POLL, {when: run.nextCheckAt}); }
+  catch { await stop(run, '无法安排下次检查，监测已中断。请重新开始。', 'handoff', true); }
+}
+async function poll(run) {
+  let failure = '无法读取预约标签页';
+  try {
+    const tab = await chrome.tabs.get(run.tabId);
+    if (!tab.url) return retryPoll(run, failure);
+    if (!official(tab.url)) return stop(run, '预约标签页已离开官网，监测已中断。', 'handoff', true);
+    if (tab.discarded) return stop(run, 'Chrome 已停用预约标签页。请打开该标签页，再点“继续当前页面”。', 'handoff', true);
+    if (tab.status === 'loading' || tab.pendingUrl) return retryPoll(run, '预约页面仍在加载');
+    failure = '预约页面没有回应';
+    const status = await pageStatus(run.tabId);
+    if (!status || status.ready === false) return retryPoll(run, failure);
+    // Only the current recognized availability page may be refreshed.
+    if (status.safe !== true) return stop(run, '官网页面已改变，保留当前页面，等待你核对。', 'handoff', true);
+    failure = '浏览器未能刷新预约页面';
+    await chrome.tabs.reload(run.tabId);
+  } catch { return retryPoll(run, failure); }
+  delete run.pollRetry;
+  run.phase = 'checking'; run.nextCheckAt = null;
+  await save(run, '正在重新检查空位。');
+  try { await chrome.alarms.create(GUARD, {when: Date.now() + 45000}); }
+  catch { await stop(run, '无法安排页面检查，监测已中断。请重新开始。', 'handoff', true); }
 }
 function isOptions(sender) {
   // An options page opened in its own browser tab also has sender.tab.
@@ -58,8 +98,12 @@ async function handle(message, sender) {
     if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('offscreen.html')) await TerminSound.ended(message.runId);
     return {ok: true};
   }
-  if (['START', 'STOP', 'OPEN_TAB', 'SAVE_CONFIG', 'CLEAR_PROFILE', 'TEST_SOUND', 'STOP_SOUND', 'RESET_SUBMISSION'].includes(message.type) && !isOptions(sender)) throw new Error('请从浏览器工具栏的扩展图标重新打开设置页，再重试。');
+  if (['START', 'STOP', 'OPEN_TAB', 'SAVE_CONFIG', 'CLEAR_PROFILE', 'TEST_SOUND', 'TEST_INTERRUPTION_SOUND', 'STOP_SOUND', 'RESET_SUBMISSION'].includes(message.type) && !isOptions(sender)) throw new Error('请从浏览器工具栏的扩展图标重新打开设置页，再重试。');
   if (message.type === 'TEST_SOUND') { const config = (await chrome.storage.local.get('config')).config; if (!await TerminSound.start('test-' + crypto.randomUUID(), message.duration ?? config?.alarmDuration ?? 120, '测试铃声（手动点击）')) throw new Error('铃声无法播放，请检查浏览器和系统音量。'); return {ok: true}; }
+  if (message.type === 'TEST_INTERRUPTION_SOUND') {
+    if (!await TerminSound.interrupted()) throw new Error('中断提示音无法播放，请检查浏览器和系统音量。');
+    return {ok: true};
+  }
   if (message.type === 'STOP_SOUND') { await TerminSound.stop(); return {ok: true}; }
   if (message.type === 'RESET_SUBMISSION') {
     if (run.active || message.confirmedNotBooked !== true) throw new Error('请先暂停，并确认官网及邮箱中没有成功预约。');
@@ -150,17 +194,22 @@ async function handle(message, sender) {
     if (run.selected) return {ok: true, run: await stop(run, '已选择过时间，但官网返回了可选时间页。请核对是否失效后再开始，避免重复预约。', 'handoff', true)};
     const config = (await chrome.storage.local.get('config')).config;
     await clearAlarms(); run.phase = 'waiting'; run.checks++;
+    delete run.pollRetry;
     run.nextCheckAt = Date.now() + config.interval * 1000 + Math.floor(Math.random() * config.interval * 150);
     await save(run, String(message.message).slice(0, 240));
-    await chrome.alarms.create(POLL, {when: run.nextCheckAt});
+    try { await chrome.alarms.create(POLL, {when: run.nextCheckAt}); }
+    catch { return {ok: true, active: false, run: await stop(run, '无法安排下次检查，监测已中断。请重新开始。', 'handoff', true)}; }
     return {ok: true, active: true};
   }
   if (message.type === 'RESTART') {
     if (run.selected) return {ok: true, run: await stop(run, '选过时间后会话失效，请手动核对官网结果。', 'handoff', true)};
-    await clearAlarms(); run.phase = 'checking';
+    await clearAlarms(); run.phase = 'checking'; run.nextCheckAt = null;
+    delete run.pollRetry;
     await save(run, '会话已过期，重新选择 RWTH 学生服务。');
-    await chrome.tabs.update(run.tabId, {url: C.START});
-    await chrome.alarms.create(GUARD, {when: Date.now() + 45000});
+    try {
+      await chrome.tabs.update(run.tabId, {url: C.START});
+      await chrome.alarms.create(GUARD, {when: Date.now() + 45000});
+    } catch { return {ok: true, active: false, run: await stop(run, '官网会话已过期，未能重新打开预约页。请重新开始。', 'handoff', true)}; }
     return {ok: true};
   }
   if (message.type === 'HUMAN_WAIT') {
@@ -182,30 +231,20 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 chrome.alarms.onAlarm.addListener(alarm => serial(async () => {
   const run = await state();
   if (!run.active || run.phase === 'human-wait') return;
-  if (alarm.name === GUARD) { await stop(run, run.submittedAt ? '已发送一次预约但官网响应未确认，请核对官网及邮箱；不会重复提交。' : '页面 45 秒未推进，请检查网络、提示窗或验证码后继续。', 'handoff', true); return; }
-  if (alarm.name !== POLL || run.phase !== 'waiting') return;
-  try {
-    const tab = await chrome.tabs.get(run.tabId);
-    if (!official(tab.url)) { await stop(run, '预约标签页已离开官网，已暂停。'); return; }
-    // Never refresh a personal-data/review page, including one the user opened manually.
-    const status = await chrome.tabs.sendMessage(run.tabId, {type: 'CAN_RELOAD'});
-    if (!status?.safe) { await stop(run, '官网页面已改变，保留当前页面，等待你核对。', 'handoff', true); return; }
-    run.phase = 'checking'; run.nextCheckAt = null;
-    await save(run, '正在重新检查空位。');
-    await chrome.tabs.reload(run.tabId);
-    await chrome.alarms.create(GUARD, {when: Date.now() + 45000});
-  } catch { await stop(run, '预约标签页已关闭或无法读取，请打开设置页重新开始。', 'handoff', true); }
+  if (alarm.name === GUARD && run.phase !== 'waiting') { await stop(run, run.submittedAt ? '已发送一次预约但官网响应未确认，请核对官网及邮箱；不会重复提交。' : '页面 45 秒未推进，请检查网络、提示窗或验证码后继续。', 'handoff', true); return; }
+  if (alarm.name !== POLL || run.phase !== 'waiting' || alarm.scheduledTime < run.nextCheckAt) return;
+  await poll(run);
 }).catch(() => {}));
 chrome.tabs.onRemoved.addListener(tabId => serial(async () => {
-  const run = await state(); if (run.tabId === tabId && run.active) await stop(run, '预约标签页已关闭，监测停止。');
+  const run = await state(); if (run.tabId === tabId && run.active) await stop(run, '预约标签页已关闭，监测已中断。', 'handoff', true);
 }));
 chrome.runtime.onStartup.addListener(() => serial(async () => {
   await TerminSound.stop();
-  const run = await state(); if (run.active) await stop(run, '浏览器已重启，请在设置页检查后手动继续。');
+  const run = await state(); if (run.active) await stop(run, '浏览器已重启，请在设置页检查后手动继续。', 'handoff', true);
 }));
 chrome.runtime.onInstalled.addListener(() => serial(async () => {
   await TerminSound.stop();
-  const run = await state(); if (run.active) await stop(run, '扩展已更新／重新加载，请检查后手动继续。');
+  const run = await state(); if (run.active) await stop(run, '扩展已更新／重新加载，请检查后手动继续。', 'handoff', true);
 }));
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 chrome.notifications.onClicked.addListener(() => chrome.runtime.openOptionsPage());

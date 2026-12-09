@@ -8,7 +8,7 @@
   }
   async function ensureDocument() {
     if (await exists()) return;
-    if (!creating) creating = chrome.offscreen.createDocument({url: 'offscreen.html', reasons: ['AUDIO_PLAYBACK'], justification: 'Play the user-requested appointment alarm for two minutes or until dismissed.'});
+    if (!creating) creating = chrome.offscreen.createDocument({url: 'offscreen.html', reasons: ['AUDIO_PLAYBACK'], justification: 'Play appointment alarms and monitoring interruption sounds.'});
     try { await creating; } finally { creating = null; }
   }
   root.TerminSound = {
@@ -27,9 +27,16 @@
         return false;
       }
     }); },
+    interrupted() { return serial(async () => {
+      try {
+        await ensureDocument();
+        const response = await chrome.runtime.sendMessage({target: 'offscreen', type: 'PLAY_INTERRUPTION'});
+        return response?.ok === true;
+      } catch { return false; }
+    }); },
     stop() { return serial(async () => {
       const old = (await chrome.storage.local.get('sound')).sound || {};
-      if (await exists()) await chrome.runtime.sendMessage({target: 'offscreen', type: 'STOP_ALARM'});
+      try { if (await exists()) await chrome.runtime.sendMessage({target: 'offscreen', type: 'STOP_ALARM'}); } catch { /* The audio document may have just closed. */ }
       await chrome.storage.local.set({sound: {...old, active: false}});
     }); },
     ended(runId) { return serial(async () => {

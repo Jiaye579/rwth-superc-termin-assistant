@@ -32,10 +32,59 @@
     el.dispatchEvent(new win.Event('input', {bubbles: true}));
     el.dispatchEvent(new win.Event('change', {bubbles: true}));
   }
-  function slots(doc) {
+  const dateHeading = 'summary,h2,h3,h4,h5,h6,[role="tab"],.ui-accordion-header,button[aria-expanded][aria-controls]';
+  const datePanel = '.suggest_details_panel,.ui-accordion-content,[role="tabpanel"]';
+  const disabledSlot = el => el.matches(':disabled,[aria-disabled="true"],.disabled,.ui-state-disabled');
+  function calendarGroup(table, doc) {
+    // A date can head its own details element or precede a panel in a shared accordion.
+    // Only use a local relationship. The entire calendar can contain multiple dates.
+    for (let node = table; node && node !== doc.body && node.id !== 'inhalt'; node = node.parentElement) {
+      if (node.tagName === 'DETAILS') {
+        const header = [...node.children].find(child => child.tagName === 'SUMMARY');
+        const date = C.parseDate(text(header));
+        if (date) {
+          const panel = [...node.children].find(child => child.contains(table));
+          return {date, header, panel, closed: !node.open};
+        }
+      }
+      if (node !== table && !node.matches(datePanel) && !node.parentElement.matches('#sugg_accordion, #suggest_details, #details_suggest_times')) continue;
+      const labelId = node.getAttribute('aria-labelledby')?.trim();
+      const linked = labelId && doc.getElementById(labelId);
+      const previous = node.previousElementSibling;
+      const header = linked?.matches(dateHeading) ? linked : previous;
+      if (!header?.matches(dateHeading) || node.contains(header) || !node.parentElement.contains(header)) continue;
+      const date = C.parseDate(text(header));
+      if (!date) continue;
+      const toggle = header.querySelector('button[aria-expanded],button[aria-controls]') || header;
+      const controls = toggle.getAttribute('aria-controls');
+      if (header !== linked && controls && controls !== node.id && ![...node.children].some(child => child.id === controls)) continue;
+      const closed = toggle.getAttribute('aria-expanded') === 'false' || node.hidden || node.getAttribute('aria-hidden') === 'true'
+        || node.ownerDocument.defaultView.getComputedStyle(node).display === 'none';
+      return {date, header: toggle, panel: node, closed};
+    }
+    return null;
+  }
+  function readCalendar(doc) {
+    const buttons = all(doc, '.sugg_table .suggest_btn');
+    if (!buttons.length) return null;
+    const groups = new Map(), found = [];
+    let unresolved = false;
+    for (const control of buttons) {
+      if (disabledSlot(control)) continue;
+      const table = control.closest('.sugg_table');
+      if (!groups.has(table)) groups.set(table, calendarGroup(table, doc));
+      const group = groups.get(table);
+      const time = C.parseTime(text(control)) || C.parseTime(label(control)) || C.parseTime(control.title);
+      if (!group || !time) { unresolved = true; continue; }
+      const hidden = control.closest('[hidden],[aria-hidden="true"]');
+      const expand = group.closed && (!hidden || hidden === group.panel) && visible(group.header) ? group.header : null;
+      if (!visible(control) && !expand) { unresolved = true; continue; }
+      found.push({date: group.date, time, el: control, control, expand, label: `${group.date} ${time}`});
+    }
+    return {found, unresolved};
+  }
+  function readGenericSlots(doc) {
     const found = [];
-    // suggest_details_summary is only the date heading. The actual buttons live in
-    // its sibling panel inside details_suggest_times, not inside the summary.
     const areas = all(doc, '#sugg_accordion, #suggest_details, #details_suggest_times, .suggest_details_panel, .sugg_table');
     const areasToRead = areas.length ? areas : [doc.querySelector('#inhalt') || doc.body];
     const selector = 'input[type="radio"],button,input[type="submit"],input[type="button"],a[href],[role="button"]';
@@ -67,6 +116,7 @@
     }
     return found;
   }
+  function slots(doc) { return readCalendar(doc)?.found ?? readGenericSlots(doc); }
   function isChallengeField(el) {
     return /captcha|sicherheitsfrage|security.?code/i.test([el.id, el.name, label(el)].join(' '));
   }
@@ -253,9 +303,10 @@
     if ([4, 5, 6].includes(currentStep) && !context(doc)) return {kind: 'pause', message: '预约摘要未能确认是 RWTH 学生及 SuperC，请手动核对。'};
     if (currentStep === 4) {
       if (/Kein freier Termin verfügbar/.test(body)) return {kind: 'watch', message: '暂无空位，等待下次检查。'};
-      const available = slots(doc);
-      const calendarButtons = all(doc, '.sugg_table .suggest_btn');
-      if (!available.length && calendarButtons.length && calendarButtons.every(el => el.disabled || el.getAttribute('aria-disabled') === 'true')) return {kind: 'watch', message: '本页时间已全部失效，继续检查新空位。'};
+      const calendar = readCalendar(doc);
+      if (calendar?.unresolved) return {kind: 'pause', message: '有时间按钮无法核实所属日期、时刻或折叠状态，请手动核对。'};
+      const available = calendar?.found ?? readGenericSlots(doc);
+      if (calendar && !available.length) return {kind: 'watch', message: '本页时间已全部失效，继续检查新空位。'};
       if (!available.length) return {kind: 'pause', message: '时间页面结构无法识别，请手动选择；不会把未知页面当成无号。'};
       const best = C.choose(available, config);
       if (!best) return {kind: 'watch', message: '有时间但不符合你的日期／时段条件，继续监测。'};

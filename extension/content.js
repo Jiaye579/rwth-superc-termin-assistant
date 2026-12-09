@@ -118,7 +118,7 @@
     else if (message.type === 'WAKE') { wake(); reply({ok: true}); }
     else if (message.type === 'CAN_RELOAD') {
       const plan = config ? A.inspect(document, config) : null;
-      reply({safe: active && plan?.kind === 'watch' && A.step(document) === 4});
+      reply({ready: active, safe: active && plan?.kind === 'watch' && A.step(document) === 4});
     }
   });
   for (const event of ['input', 'change', 'focusout']) document.addEventListener(event, () => { if (active && humanWaiting) later(300); }, true);
